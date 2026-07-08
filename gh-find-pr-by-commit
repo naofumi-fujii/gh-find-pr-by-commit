@@ -1,0 +1,207 @@
+#!/bin/bash
+
+# gh-find-pr-by-commit: find which pull request a commit belongs to.
+# 1. Walk the local git history (--ancestry-path) and extract the oldest
+#    "Merge pull request #N" merge commit
+# 2. Fall back to the GitHub API when the commit cannot be resolved locally
+#    or does not exist in the local history (e.g. orphan commits after a
+#    history rewrite, or commits on an open PR's head branch)
+
+usage() {
+  echo "Usage: gh find-pr-by-commit <commit_hash> [--branch <branch_name>]"
+  echo "Example: gh find-pr-by-commit 2f902a7616f700a9fd4833764e94f38a02b2a6ea"
+  echo "         gh find-pr-by-commit 2f902a7616f700a9fd4833764e94f38a02b2a6ea --branch main"
+  echo ""
+  echo "When --branch is omitted, the default branch is detected automatically."
+  exit 1
+}
+
+if [ -z "$1" ]; then
+  usage
+fi
+
+COMMIT_HASH=$1
+TARGET_BRANCH=""
+
+# Parse options
+shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --branch)
+      TARGET_BRANCH="$2"
+      shift 2
+      ;;
+    *)
+      echo "Unknown option: $1"
+      usage
+      ;;
+  esac
+done
+
+# Detect the default branch when --branch is not given
+if [ -z "$TARGET_BRANCH" ]; then
+  # Try origin/HEAD first
+  TARGET_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@')
+
+  # Fall back to main or master
+  if [ -z "$TARGET_BRANCH" ]; then
+    if git show-ref --verify --quiet refs/remotes/origin/main; then
+      TARGET_BRANCH="main"
+    elif git show-ref --verify --quiet refs/remotes/origin/master; then
+      TARGET_BRANCH="master"
+    else
+      echo "Error: could not detect the default branch"
+      echo "Specify one with the --branch option"
+      exit 1
+    fi
+  fi
+  echo "Using default branch: ${TARGET_BRANCH}"
+fi
+
+echo "Searching for PRs containing commit ${COMMIT_HASH}..."
+echo ""
+
+# Extract owner/repo from the origin remote URL (used to build PR URLs)
+REMOTE_URL=$(git remote get-url origin 2>/dev/null)
+REPO_URL=""
+OWNER_REPO=""
+if [[ "$REMOTE_URL" =~ github\.com[:/]([^/]+/[^/.]+) ]]; then
+  OWNER_REPO="${BASH_REMATCH[1]}"
+  REPO_URL="https://github.com/${OWNER_REPO}"
+fi
+
+# Query the GitHub API for PRs associated with a commit (merged and open)
+# Returns 0 when something was printed, 1 when nothing was found / unusable
+lookup_via_github_api() {
+  local sha=$1
+  if [ -z "$OWNER_REPO" ]; then
+    return 1
+  fi
+  local json
+  json=$(gh api "repos/${OWNER_REPO}/commits/${sha}/pulls" 2>/dev/null)
+  if [ -z "$json" ] || [ "$json" = "[]" ]; then
+    return 1
+  fi
+  echo "$json" | jq -r '.[] | "PR #\(.number) (\(.state), merged: \(.merged_at // "no"))\n  title: \(.title)\n  user:  \(.user.login)\n  url:   \(.html_url)"'
+  return 0
+}
+
+# Find open PRs whose head branch contains the commit.
+# The commits/{sha}/pulls API misses intermediate commits reachable only
+# through merge commits and some open PRs, so this complements it by
+# looking up PRs from the branch side.
+# Returns 0 when something was printed, 1 when nothing was found / unusable
+lookup_open_pr_via_branches() {
+  local sha=$1
+  local found=0
+  local branches
+  branches=$(git branch -r --contains "$sha" 2>/dev/null \
+    | sed 's|^[ *]*||' \
+    | grep '^origin/' \
+    | sed 's|^origin/||' \
+    | grep -vE '^(HEAD$| -> )')
+  if [ -z "$branches" ]; then
+    return 1
+  fi
+  while IFS= read -r branch; do
+    [ -z "$branch" ] && continue
+    [ "$branch" = "$TARGET_BRANCH" ] && continue
+    local pr
+    pr=$(gh pr list --state open --head "$branch" --json number,title,url,headRefName 2>/dev/null)
+    if [ -n "$pr" ] && [ "$pr" != "[]" ]; then
+      echo "$pr" | jq -r '.[] | "OPEN PR #\(.number)\n  head:  \(.headRefName)\n  title: \(.title)\n  url:   \(.url)"'
+      found=1
+    fi
+  done <<<"$branches"
+  [ $found -eq 1 ]
+}
+
+# When the commit does not exist in the local history (orphan commits after
+# filter-branch/BFG etc.), the GitHub API is the only option
+if ! git cat-file -e "${COMMIT_HASH}^{commit}" 2>/dev/null; then
+  echo "Commit ${COMMIT_HASH} does not exist in the local git history"
+  if [ -z "$OWNER_REPO" ]; then
+    echo "Could not determine the repository from the origin remote URL"
+    exit 1
+  fi
+  echo "Falling back to the GitHub API: ${OWNER_REPO}"
+  echo ""
+  if lookup_via_github_api "$COMMIT_HASH"; then
+    exit 0
+  fi
+  echo "No PR associated with this commit was found"
+  exit 1
+fi
+
+# Check whether the target branch contains the commit
+IN_TARGET_BRANCH=0
+if git branch -r --contains "$COMMIT_HASH" 2>/dev/null | grep -q "origin/$TARGET_BRANCH"; then
+  echo "Commit ${COMMIT_HASH} is contained in branch ${TARGET_BRANCH}"
+  IN_TARGET_BRANCH=1
+else
+  echo "Commit ${COMMIT_HASH} is NOT contained in branch ${TARGET_BRANCH}"
+fi
+echo ""
+
+FOUND_PR=""
+
+if [ $IN_TARGET_BRANCH -eq 1 ]; then
+  # Pick the oldest "Merge pull request #N" merge on the ancestry path
+  # - excludes reverse merges like "Merge branch 'develop' into feature/..."
+  # - even when the commit reached the branch via a release branch, the
+  #   oldest PR merge is returned, i.e. the PR where the code was reviewed
+  echo "Searching the git log for a PR merge commit..."
+  MERGE_LINE=$(git log "origin/$TARGET_BRANCH" \
+    --ancestry-path "${COMMIT_HASH}..origin/$TARGET_BRANCH" \
+    --merges --reverse \
+    --grep="^Merge pull request #" \
+    --format="%H %s" 2>/dev/null | head -1)
+
+  if [ -n "$MERGE_LINE" ]; then
+    MERGE_HASH=$(echo "$MERGE_LINE" | cut -d' ' -f1)
+    MERGE_MESSAGE=$(echo "$MERGE_LINE" | cut -d' ' -f2-)
+    echo "Merge commit: $MERGE_HASH"
+    echo "Message: $MERGE_MESSAGE"
+
+    MERGE_PR=$(echo "$MERGE_MESSAGE" | grep -oE '#[0-9]+' | head -1 | tr -d '#')
+    if [ -n "$MERGE_PR" ]; then
+      echo ""
+      echo "Detected PR number: #${MERGE_PR}"
+      if [ -n "$REPO_URL" ]; then
+        echo "URL: ${REPO_URL}/pull/${MERGE_PR}"
+      fi
+      FOUND_PR=$MERGE_PR
+    fi
+  else
+    echo "No 'Merge pull request #N' merge found on the ancestry path"
+  fi
+fi
+
+# Look for a PR number in the commit message (catches squash merges etc.)
+PR_FROM_MESSAGE=$(git log --format=%s -n 1 "$COMMIT_HASH" 2>/dev/null | grep -oE '#[0-9]+' | head -1 | tr -d '#')
+
+if [ -n "$PR_FROM_MESSAGE" ]; then
+  echo ""
+  echo "PR number found in the commit message: #${PR_FROM_MESSAGE}"
+  if [ -n "$REPO_URL" ]; then
+    echo "URL: ${REPO_URL}/pull/${PR_FROM_MESSAGE}"
+  fi
+  [ -z "$FOUND_PR" ] && FOUND_PR=$PR_FROM_MESSAGE
+fi
+
+# When the local search could not identify a PR, fall back to the API
+# - GitHub API: query PRs associated with the commit first
+# - open PR branch lookup: complements open PRs the API misses
+if [ -z "$FOUND_PR" ]; then
+  echo ""
+  echo "Could not identify a PR locally. Falling back to the GitHub API..."
+  if lookup_via_github_api "$COMMIT_HASH"; then
+    exit 0
+  fi
+  echo "Not found via the GitHub API either; searching open PR head branches..."
+  if lookup_open_pr_via_branches "$COMMIT_HASH"; then
+    exit 0
+  fi
+  echo "Could not identify a PR"
+  exit 1
+fi
